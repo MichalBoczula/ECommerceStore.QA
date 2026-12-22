@@ -1,9 +1,12 @@
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
+from hashlib import sha256
+from re import fullmatch
 
 from httpx2 import AsyncClient, RequestError, Response
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from ecommerce_store_qa.application.authoring_context import CONTEXT_PATHS, AuthoringContext, ContextFile, version
 from ecommerce_store_qa.application.e2e_models import (
     E2E_REPOSITORY,
     FEATURE_PATH,
@@ -13,6 +16,7 @@ from ecommerce_store_qa.application.e2e_models import (
     E2EPullRequest,
     E2EUnavailableError,
 )
+from ecommerce_store_qa.application.session_service import MAX_EXCHANGE_BYTES, ExchangeTooLargeError
 
 BASE_BRANCH = "main"
 REPO_API = f"repos/{E2E_REPOSITORY}"
@@ -40,6 +44,11 @@ class _File(BaseModel):
             raise E2EUnavailableError from None
 
 
+class _ContextFile(_File):
+    path: str
+    type: str
+
+
 class _PullHead(BaseModel):
     ref: str
 
@@ -56,6 +65,32 @@ _PULLS = TypeAdapter(list[_Pull])
 class GitHubFeaturePublisher:
     def __init__(self, client: AsyncClient) -> None:
         self._client = client
+
+    async def read_context(self) -> AuthoringContext:
+        commit = (await self._ref(BASE_BRANCH)).object.sha
+        if not fullmatch(r"[a-f0-9]{40}", commit):
+            raise E2EUnavailableError
+        files: list[ContextFile] = []
+        size = 0
+        try:
+            for path in CONTEXT_PATHS:
+                response = await self._request("GET", f"{REPO_API}/contents/{path}", params={"ref": commit})
+                item = _parse(response, _ContextFile)
+                if item.type != "file" or item.path != path:
+                    raise E2EUnavailableError
+                raw = item.read()
+                size += len(raw)
+                if size > MAX_EXCHANGE_BYTES:
+                    raise ExchangeTooLargeError
+                files.append(ContextFile(path=path, content=raw.decode("utf-8"), sha256=sha256(raw).hexdigest()))
+            return AuthoringContext(
+                commit_sha=commit,
+                template_version=version(files[0].content),
+                template_sha256=files[0].sha256,
+                files=tuple(files),
+            )
+        except ValueError:
+            raise E2EUnavailableError from None
 
     async def publish(self, proposal: E2EProposal) -> E2EPullRequest:
         branch = f"qa/catalog-phone-details-{proposal.feature_sha256[:24]}"

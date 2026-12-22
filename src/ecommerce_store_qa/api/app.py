@@ -26,6 +26,7 @@ from ecommerce_store_qa.api.errors import (
     install_error_handlers,
     problem_responses,
 )
+from ecommerce_store_qa.application.authoring_context import AuthoringContext, ContextService
 from ecommerce_store_qa.application.e2e_models import AuthorRequest, E2EProposal, E2EPullRequest, PublishRequest
 from ecommerce_store_qa.application.e2e_service import E2EService
 from ecommerce_store_qa.application.ports import SessionRepository
@@ -90,6 +91,7 @@ def create_app(
                     )
                 )
                 publisher = GitHubFeaturePublisher(github)
+            app.state.context_service = ContextService(sessions, publisher)
             app.state.e2e_service = E2EService(sessions, handoffs, publisher)
             yield
 
@@ -154,6 +156,11 @@ def create_app(
         session_id: UUID, exchange_id: UUID, service: Annotated[SessionService, Depends(session_service)]
     ) -> ExchangeResponse:
         return ExchangeResponse.from_domain(await service.get_exchange(session_id, exchange_id))
+
+    @router.put("/{session_id}/e2e-context", responses=problem_responses(400, 401, 404, 409, 413, 503))
+    async def pin_e2e_context(session_id: UUID, request: Request) -> AuthoringContext:
+        """Pin the functional API standard and reference files once per author session."""
+        return await cast(ContextService, request.app.state.context_service).pin(session_id)
 
     @router.put("/{session_id}/e2e-proposals/{proposal_id}", responses=problem_responses(400, 401, 404, 409, 413, 503))
     async def author_e2e(

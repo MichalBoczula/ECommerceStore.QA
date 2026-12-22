@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from pymongo.errors import ConnectionFailure
 from starlette.exceptions import HTTPException
 
+from ecommerce_store_qa.application.authoring_context import AuthorSessionRequiredError
 from ecommerce_store_qa.application.e2e_models import (
     BaHandoffError,
     E2EPublicationConflictError,
@@ -60,6 +61,7 @@ BAD_REQUEST = ErrorSpec(400, "invalid_request", "Request validation failed.")
 UNAUTHORIZED = ErrorSpec(401, "unauthorized", "A valid API key is required.")
 UNAVAILABLE = ErrorSpec(503, "service_unavailable", "The session store is unavailable.")
 ERRORS: dict[type[Exception], ErrorSpec] = {
+    AuthorSessionRequiredError: ErrorSpec(409, "author_session_required", "Use an author session for E2E context."),
     SessionNotFoundError: ErrorSpec(404, "session_not_found", "Session was not found."),
     ExchangeNotFoundError: ErrorSpec(404, "exchange_not_found", "Exchange was not found."),
     ExchangeConflictError: ErrorSpec(409, "exchange_conflict", "The exchange ID already has different content."),
