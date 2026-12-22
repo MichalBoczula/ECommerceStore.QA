@@ -46,6 +46,39 @@ Execute sessions return 409. An unavailable or malformed source returns 503 and 
 
 This endpoint prepares functional API inputs only. It does not call a model, publish changes or modify the existing storefront proposal flow.
 
+## Prepare and validate a functional test plan
+
+Use an authenticated `author` session. Choose one new plan UUID and keep it for retries. Supply the published BA identifiers and the SHA-256 recorded at approval.
+
+```http
+PUT /api/v1/sessions/{sessionId}/test-plans/{planId}/input
+X-Api-Key: <QA_API_KEY>
+Content-Type: application/json
+
+{"baSessionId":"<BA session UUID>","baRunId":"<BA run UUID>","draftSha256":"<approved BA digest>"}
+```
+
+QA checks the BA publication, session pins, operation-specific OpenAPI reference, process references and citations. It pins the E2E context automatically. The response includes `inputSha256` and `context` with the operation, process, all criteria, evidence locators, limitations, open questions and E2E revision. Use the same session's `e2e-context` endpoint for the seven files. A retry returns the saved input. Changed input under the same plan ID returns 409. The server reserves the `planning` exchange source.
+
+Submit a candidate to the following validation endpoint. The example assumes a single criterion whose only scenario requires an unavailable fixture.
+
+```http
+POST /api/v1/sessions/{sessionId}/test-plans/{planId}/validate
+X-Api-Key: <QA_API_KEY>
+Content-Type: application/json
+
+{
+  "inputSha256": "<digest returned by input>",
+  "criteria": [
+    {"criterionIndex": 0, "status": "blocked", "scenarios": [], "gaps": ["Isolated empty catalogue required"]}
+  ]
+}
+```
+
+Include each zero-based criterion index exactly once. A proposed criterion requires scenarios and no gaps. Partial coverage requires both. A blocked criterion requires gaps and no scenarios. Each scenario supplies a unique `scenarioId`, title, `sourceIds` drawn from that criterion, given, when, then, fixtures, numeric `expectedStatus` and observable assertions. See Swagger for the full schema.
+
+A successful check returns the input and candidate digests plus counts by status. Structural errors return 400. A stale digest, missing criterion, duplicate scenario ID or unrelated citation returns 409. This check is stateless and cannot establish semantic correctness or execution. No model invocation, approval, test execution or publication occurs.
+
 ## Author a storefront BDD test
 
 The first journey opens a phone from the catalog and verifies its details.

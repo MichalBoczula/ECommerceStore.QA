@@ -356,3 +356,149 @@ def test_invalid_context_is_not_saved(fault: str, status: int) -> None:
         response = client.put(f"{root}/{session}/e2e-context", headers=headers)
         assert response.status_code == status, response.text
         assert not store.exchanges
+
+
+def test_prepare_and_validate_functional_plan() -> None:
+    store = MemoryRepository()
+    settings = Settings(
+        api_key=SecretStr("key"),
+        ba_api_key=SecretStr("ba"),
+        ba_api_url=AnyHttpUrl("https://ba.example"),
+        e2e_github_token=SecretStr("github"),
+    )
+    headers = {"X-Api-Key": "key"}
+    ba_session, run = str(uuid4()), str(uuid4())
+    pin = {"baSessionId": ba_session, "baRunId": run, "draftSha256": "a" * 64}
+    cite = {"sourceIds": ["contract"]}
+    question = "What if the query parameter is omitted?"
+    criterion = {**cite, "title": "Read", "given": "A record exists", "when": "Reading", "then": "Return it"}
+    process = {
+        "title": "Read profiles",
+        "actors": [{"id": "user", "name": "User"}],
+        "steps": [
+            {**cite, "id": key, "actorId": "user", "kind": key, "label": key} for key in ("start", "task", "end")
+        ],
+        "transitions": [
+            {**cite, "fromId": a, "toId": b, "condition": "", "kind": "main"}
+            for a, b in (("start", "task"), ("task", "end"))
+        ],
+        "acceptanceCriteria": [
+            criterion,
+            {**criterion, "title": "Missing profile", "then": "Return 404", "sourceIds": ["bdd"]},
+        ],
+        "openQuestions": [question],
+        "description": [{**cite, "text": "Look up a profile"}],
+        "validationRules": [],
+    }
+    source = {"service": "users", "snapshotId": "s1", "title": "Users", "commitSha": "d" * 40, "bundleSha256": "e" * 64}
+    sources = [
+        {**source, "id": "contract", "path": "sources/openapi.json#/paths/~1customers/get"},
+        {**source, "id": "bdd", "path": "bdd/read.feature"},
+    ]
+    state = {"status": "draft"}
+    reads: list[str] = []
+
+    def ba(request: Request) -> Response:
+        assert request.url.path == f"/api/v1/sessions/{ba_session}/runs/{run}/handoff"
+        reads.append(request.url.path)
+        return Response(
+            200,
+            json={
+                "id": run,
+                "sessionId": ba_session,
+                "status": state["status"],
+                "approvedAt": "2026-01-01T00:00:00Z",
+                "publishedAt": "2026-01-02T00:00:00Z",
+                "draftSha256": pin["draftSha256"],
+                "jiraIssue": {"key": "KAN-1"},
+                "request": {"service": "users", "method": "GET", "path": "/customers"},
+                "draft": {
+                    "schemaVersion": 1,
+                    "snapshotId": "s1",
+                    "evidenceExchangeId": str(uuid4()),
+                    "process": process,
+                    "sources": sources,
+                    "missingEvidence": [],
+                    "limitations": [],
+                },
+            },
+        )
+
+    def github(request: Request) -> Response:
+        assert request.method == "GET"
+        if request.url.path.endswith("/heads/main"):
+            return Response(200, json={"object": {"sha": "b" * 40}})
+        path = request.url.path.split("/contents/")[1]
+        return Response(
+            200,
+            json={
+                "type": "file",
+                "path": path,
+                "sha": "b" * 40,
+                "encoding": "base64",
+                "content": b64encode(b"Version: 1.1.0").decode(),
+            },
+        )
+
+    app = create_app(settings, store, ba_transport=MockTransport(ba), github_transport=MockTransport(github))
+    with TestClient(app) as client:
+        root = "/api/v1/sessions"
+        session = client.post(root, headers=headers, json={"operation": "author", "snapshotId": "s1"}).json()["id"]
+        url = f"{root}/{session}/test-plans/{uuid4()}"
+        assert client.put(url + "/input", json=pin).status_code == 401
+        client.headers.update(headers)
+        assert client.post(url + "/validate", json={}).status_code == 400
+        assert client.put(url + "/input", json=pin).status_code == 409
+        state["status"] = "published"
+        assert client.put(url + "/input", json={**pin, "draftSha256": "0" * 64}).status_code == 409
+        source_path = sources[0]["path"]
+        sources[0]["path"] = "sources/openapi.json#/paths/~1wrong/get"
+        assert client.put(url + "/input", json=pin).status_code == 409
+        sources[0]["path"] = source_path
+        result = client.put(url + "/input", json=pin)
+        assert result.status_code == 200, result.text
+        data = result.json()
+        assert data["context"]["draft"]["process"]["openQuestions"] == [question]
+        assert data["context"]["e2eCommitSha"] == "b" * 40
+        count = len(reads)
+        assert client.put(url + "/input", json=pin).json() == data
+        assert client.put(url + "/input", json={**pin, "baRunId": str(uuid4())}).status_code == 409
+        assert len(reads) == count
+
+        scenario: dict[str, object] = {
+            **criterion,
+            "scenarioId": "Users_01",
+            "expectedStatus": 200,
+            "fixtures": ["Record"],
+            "assertions": ["Check ID"],
+        }
+        first: dict[str, object] = {
+            "criterionIndex": 0,
+            "status": "partial",
+            "scenarios": [scenario],
+            "gaps": ["Missing audit access"],
+        }
+        second: dict[str, object] = {
+            "criterionIndex": 1,
+            "status": "blocked",
+            "scenarios": [],
+            "gaps": ["Needs isolated data"],
+        }
+        plan: dict[str, object] = {"inputSha256": data["inputSha256"], "criteria": [first, second]}
+        check = url + "/validate"
+        ok = client.post(check, json=plan)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["blocked"] == ok.json()["partial"] == 1
+        assert client.post(check, json=plan).json() == ok.json()
+        assert client.post(check, json={**plan, "inputSha256": "0" * 64}).status_code == 409
+        for items in (
+            [first],
+            [first, first],
+            [{**first, "scenarios": [scenario, scenario]}, second],
+            [{**first, "scenarios": [{**scenario, "sourceIds": ["bdd"]}]}, second],
+        ):
+            assert client.post(check, json={**plan, "criteria": items}).status_code == 409
+        assert (
+            client.post(check, json={**plan, "criteria": [first, {**second, "gaps": list[str]()}]}).status_code == 400
+        )
+        assert len(store.exchanges) == 2

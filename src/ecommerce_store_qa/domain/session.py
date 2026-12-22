@@ -14,6 +14,7 @@ class ExchangeSource(StrEnum):
     JIRA = "jira"
     RAG = "rag"
     E2E = "e2e"
+    PLANNING = "planning"
 
 
 @dataclass(frozen=True, slots=True)

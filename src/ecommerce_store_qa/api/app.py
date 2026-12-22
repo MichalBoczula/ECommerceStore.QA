@@ -29,6 +29,8 @@ from ecommerce_store_qa.api.errors import (
 from ecommerce_store_qa.application.authoring_context import AuthoringContext, ContextService
 from ecommerce_store_qa.application.e2e_models import AuthorRequest, E2EProposal, E2EPullRequest, PublishRequest
 from ecommerce_store_qa.application.e2e_service import E2EService
+from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanRequest
+from ecommerce_store_qa.application.planning_service import PlanningService, PreparedInput, ValidationReceipt
 from ecommerce_store_qa.application.ports import SessionRepository
 from ecommerce_store_qa.application.session_service import CaptureExchange, SessionService, canonical_json
 from ecommerce_store_qa.infrastructure.ba_handoff import BaHandoffClient
@@ -91,7 +93,9 @@ def create_app(
                     )
                 )
                 publisher = GitHubFeaturePublisher(github)
-            app.state.context_service = ContextService(sessions, publisher)
+            contexts = ContextService(sessions, publisher)
+            app.state.context_service = contexts
+            app.state.planning_service = PlanningService(sessions, contexts, handoffs)
             app.state.e2e_service = E2EService(sessions, handoffs, publisher)
             yield
 
@@ -156,6 +160,29 @@ def create_app(
         session_id: UUID, exchange_id: UUID, service: Annotated[SessionService, Depends(session_service)]
     ) -> ExchangeResponse:
         return ExchangeResponse.from_domain(await service.get_exchange(session_id, exchange_id))
+
+    def planning_service(request: Request) -> PlanningService:
+        return cast(PlanningService, request.app.state.planning_service)
+
+    @router.put("/{session_id}/test-plans/{plan_id}/input", responses=problem_responses(400, 401, 404, 409, 413, 503))
+    async def prepare_plan_input(
+        session_id: UUID,
+        plan_id: UUID,
+        body: PlanRequest,
+        service: Annotated[PlanningService, Depends(planning_service)],
+    ) -> PreparedInput:
+        """Pin the complete BA process and the E2E authoring revision for a functional test plan."""
+        return await service.prepare(session_id, plan_id, body)
+
+    @router.post("/{session_id}/test-plans/{plan_id}/validate", responses=problem_responses(400, 401, 404, 409, 503))
+    async def validate_plan(
+        session_id: UUID,
+        plan_id: UUID,
+        body: FunctionalPlan,
+        service: Annotated[PlanningService, Depends(planning_service)],
+    ) -> ValidationReceipt:
+        """Check structure and source mapping without approving, publishing or executing a plan."""
+        return await service.validate(session_id, plan_id, body)
 
     @router.put("/{session_id}/e2e-context", responses=problem_responses(400, 401, 404, 409, 413, 503))
     async def pin_e2e_context(session_id: UUID, request: Request) -> AuthoringContext:

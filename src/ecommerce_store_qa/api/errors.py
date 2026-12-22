@@ -16,6 +16,7 @@ from ecommerce_store_qa.application.e2e_models import (
     E2EUnavailableError,
     UnsupportedProposalError,
 )
+from ecommerce_store_qa.application.planning_service import PlanMismatchError
 from ecommerce_store_qa.application.session_service import (
     ExchangeConflictError,
     ExchangeNotFoundError,
@@ -62,6 +63,9 @@ UNAUTHORIZED = ErrorSpec(401, "unauthorized", "A valid API key is required.")
 UNAVAILABLE = ErrorSpec(503, "service_unavailable", "The session store is unavailable.")
 ERRORS: dict[type[Exception], ErrorSpec] = {
     AuthorSessionRequiredError: ErrorSpec(409, "author_session_required", "Use an author session for E2E context."),
+    PlanMismatchError: ErrorSpec(
+        409, "plan_mismatch", "Verify input digest, criterion coverage, scenario IDs and citations."
+    ),
     SessionNotFoundError: ErrorSpec(404, "session_not_found", "Session was not found."),
     ExchangeNotFoundError: ErrorSpec(404, "exchange_not_found", "Exchange was not found."),
     ExchangeConflictError: ErrorSpec(409, "exchange_conflict", "The exchange ID already has different content."),
