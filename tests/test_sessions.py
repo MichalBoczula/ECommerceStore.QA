@@ -1,4 +1,5 @@
 from base64 import b64decode, b64encode
+from hashlib import sha256
 from json import loads
 from os import getenv
 from uuid import UUID, uuid4
@@ -10,6 +11,7 @@ from pydantic import AnyHttpUrl, SecretStr
 from pymongo import MongoClient
 
 from ecommerce_store_qa.api.app import create_app
+from ecommerce_store_qa.application.authoring_context import CONTEXT_PATHS
 from ecommerce_store_qa.application.e2e_models import E2E_REPOSITORY, FEATURE_PATH, MANAGED_FEATURE
 from ecommerce_store_qa.domain.session import Exchange, Session
 from ecommerce_store_qa.infrastructure.settings import Settings
@@ -258,3 +260,99 @@ def test_mongodb_persists_capture_across_restarts() -> None:
     finally:
         with MongoClient[dict[str, object]](uri, timeoutMS=3000) as mongo:
             mongo.drop_database(database)
+
+
+def test_authoring_context_pins_one_revision_and_survives_restart() -> None:
+    store = MemoryRepository()
+    token = SecretStr("github-test")
+    settings = Settings(api_key=SecretStr("qa-test"), e2e_github_token=token)
+    headers = {"X-Api-Key": "qa-test"}
+    calls: list[str] = []
+    commit = "d" * 40
+    template = "# Standard\r\nVersion: 1.1.0\r\nŻółć\r\n"
+
+    def github(request: Request) -> Response:
+        assert request.method == "GET"
+        assert request.headers["authorization"] == "Bearer github-test"
+        assert "x-api-key" not in request.headers
+        calls.append(request.url.path)
+        prefix = f"/repos/{E2E_REPOSITORY}"
+        if request.url.path == f"{prefix}/git/ref/heads/main":
+            return Response(200, json={"object": {"sha": commit}})
+        assert request.url.params["ref"] == commit
+        path = request.url.path.removeprefix(f"{prefix}/contents/")
+        raw = (template if path == "template.md" else path).encode()
+        return Response(
+            200,
+            json={
+                "type": "file",
+                "path": path,
+                "sha": "b" * 40,
+                "encoding": "base64",
+                "content": b64encode(raw).decode(),
+            },
+        )
+
+    with TestClient(create_app(settings, store, github_transport=MockTransport(github))) as client:
+        root = "/api/v1/sessions"
+        assert client.put(f"{root}/{uuid4()}/e2e-context").status_code == 401
+        assert client.put(f"{root}/{uuid4()}/e2e-context", headers=headers).status_code == 404
+        execute = client.post(root, headers=headers, json={"operation": "execute"}).json()["id"]
+        assert client.put(f"{root}/{execute}/e2e-context", headers=headers).status_code == 409
+        assert not calls
+        session = client.post(root, headers=headers, json={"operation": "author"}).json()["id"]
+        url = f"{root}/{session}/e2e-context"
+        forged: dict[str, object] = {"source": "e2e", "request": {}, "response": {}}
+        assert client.put(f"{root}/{session}/exchanges/{uuid4()}", headers=headers, json=forged).status_code == 400
+        result = client.put(url, headers=headers)
+        assert result.status_code == 200, result.text
+        context = result.json()
+        assert context["commitSha"] == commit
+        assert context["templateVersion"] == "1.1.0"
+        assert context["templateSha256"] == sha256(template.encode()).hexdigest()
+        assert context["files"][0]["content"] == template
+        assert [f["path"] for f in context["files"]] == list(CONTEXT_PATHS)
+        assert all(f["sha256"] == sha256(f["content"].encode()).hexdigest() for f in context["files"])
+        assert "github-test" not in result.text
+        assert client.put(url, headers=headers).json() == context
+        assert len(calls) == 1 + len(CONTEXT_PATHS)
+        assert len(store.exchanges) == 1
+
+    with TestClient(
+        create_app(Settings(api_key=SecretStr("qa-test"), e2e_github_token=SecretStr("")), store)
+    ) as restarted:
+        assert restarted.put(url, headers=headers).json() == context
+        fresh = restarted.post(root, headers=headers, json={"operation": "author"}).json()["id"]
+        assert restarted.put(f"{root}/{fresh}/e2e-context", headers=headers).status_code == 503
+
+
+@pytest.mark.parametrize(("fault", "status"), [("missing", 503), ("encoding", 503), ("version", 503), ("large", 413)])
+def test_invalid_context_is_not_saved(fault: str, status: int) -> None:
+    store = MemoryRepository()
+    settings = Settings(api_key=SecretStr("qa-test"), e2e_github_token=SecretStr("github-test"))
+    headers = {"X-Api-Key": "qa-test"}
+
+    def github(request: Request) -> Response:
+        if request.url.path.endswith("/heads/main"):
+            return Response(200, json={"object": {"sha": "a" * 40}})
+        path = request.url.path.split("/contents/")[1]
+        if fault == "missing" and path == CONTEXT_PATHS[-1]:
+            return Response(404)
+        raw = {"version": b"unknown", "large": b"x" * 262145, "encoding": b"\xff"}.get(fault, b"Version: 1.1.0")
+        return Response(
+            200,
+            json={
+                "type": "file",
+                "path": path,
+                "sha": "b" * 40,
+                "encoding": "base64",
+                "content": b64encode(raw).decode(),
+            },
+        )
+
+    with TestClient(create_app(settings, store, github_transport=MockTransport(github))) as client:
+        root = "/api/v1/sessions"
+        session = client.post(root, headers=headers, json={"operation": "author"}).json()["id"]
+        response = client.put(f"{root}/{session}/e2e-context", headers=headers)
+        assert response.status_code == status, response.text
+        assert not store.exchanges

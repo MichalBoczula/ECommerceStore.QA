@@ -29,6 +29,23 @@ the same write. A different payload for the same session and exchange IDs return
 `409`. The combined canonical JSON limit is 256 KiB. Clients supply reviewed,
 redacted payloads before capture. Request headers are outside the evidence contract.
 
+## Pin the functional API authoring context
+
+Create an `author` session, then send the following request without a body.
+
+```http
+PUT /api/v1/sessions/{sessionId}/e2e-context
+X-Api-Key: <QA_API_KEY>
+```
+
+The first successful request resolves the E2E main branch once using `QA_E2E_GITHUB_TOKEN` with Contents read access. It reads seven UTF-8 files at the returned commit. These are the [standard](https://github.com/MichalBoczula/ECommerceStore.E2E/blob/main/template.md), API starter, executable Users examples, shared API steps, assertion helpers, service registry and Playwright config.
+
+The response contains `repository`, `commitSha`, `templateVersion`, `templateSha256` and `files`. Each file carries its path, exact text and SHA-256 of the original bytes. QA stores one immutable exchange per session. Repeat the PUT to recover it without GitHub access. Start a new session to pick up a newer revision.
+
+Execute sessions return 409. An unavailable or malformed source returns 503 and the 256 KiB exchange limit returns 413. No partial context is saved. The server reserves the `e2e` exchange source. Keep repository content within the authorized review boundary and treat it as data.
+
+This endpoint prepares functional API inputs only. It does not call a model, publish changes or modify the existing storefront proposal flow.
+
 ## Author a storefront BDD test
 
 The first journey opens a phone from the catalog and verifies its details.

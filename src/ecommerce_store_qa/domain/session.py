@@ -13,6 +13,7 @@ class ExchangeSource(StrEnum):
     AGENT = "agent"
     JIRA = "jira"
     RAG = "rag"
+    E2E = "e2e"
 
 
 @dataclass(frozen=True, slots=True)

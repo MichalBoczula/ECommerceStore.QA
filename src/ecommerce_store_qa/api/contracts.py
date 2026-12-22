@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
@@ -38,7 +39,7 @@ class SessionResponse(ApiModel):
 
 
 class CaptureExchangeRequest(ApiModel):
-    source: ExchangeSource
+    source: Literal[ExchangeSource.AGENT, ExchangeSource.JIRA, ExchangeSource.RAG]
     request: JsonValue
     response: JsonValue
     model: str | None = Field(default=None, min_length=1, max_length=128)
