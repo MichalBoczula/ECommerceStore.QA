@@ -1,6 +1,6 @@
 from base64 import b64decode, b64encode
 from hashlib import sha256
-from json import loads
+from json import dumps, loads
 from os import getenv
 from uuid import UUID, uuid4
 
@@ -502,3 +502,81 @@ def test_prepare_and_validate_functional_plan() -> None:
             client.post(check, json={**plan, "criteria": [first, {**second, "gaps": list[str]()}]}).status_code == 400
         )
         assert len(store.exchanges) == 2
+
+        assert client.put(url, json=pin).status_code == 503
+
+    calls: list[str] = []
+
+    def foundry(request: Request) -> Response:
+        assert (
+            request.url.path
+            == "/api/projects/dev/agents/ecommerce-quality-assurance-hosted/endpoint/protocols/openai/responses"
+        )
+        assert request.url.params["api-version"] == "v1"
+        assert request.headers["authorization"] == "Bearer test-only"
+        assert request.headers["x-agent-version-override"] == "3"
+        assert request.headers["x-client-run-id"] == url.split("/")[-1]
+        assert "x-api-key" not in request.headers
+        body = loads(request.content)
+        assert not body["store"] and not body["stream"]
+        payload = loads(body["input"])
+        assert payload["preparedInput"] == data
+        assert payload["authoringContext"]
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return Response(429, text="internal upstream details")
+        candidate = plan if len(calls) > 2 else {**plan, "inputSha256": "0" * 64}
+        return Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": dumps(candidate)}],
+                    }
+                ],
+            },
+        )
+
+    configured = settings.model_copy(
+        update={
+            "foundry_project_endpoint": "https://qa.services.ai.azure.com/api/projects/dev",
+            "foundry_agent_version": "3",
+        }
+    )
+    with TestClient(
+        create_app(
+            configured,
+            store,
+            ba_transport=MockTransport(ba),
+            github_transport=MockTransport(github),
+            foundry_transport=MockTransport(foundry),
+            foundry_token=lambda: "test-only",
+        )
+    ) as client:
+        assert client.put(url, json=pin).status_code == 401
+        client.headers.update(headers)
+        unavailable = client.put(url, json=pin)
+        assert unavailable.status_code == 503 and "internal upstream details" not in unavailable.text
+        assert client.put(url, json=pin).status_code == 502
+        assert client.get(url).status_code == 404
+        generated = client.put(url, json=pin)
+        assert generated.status_code == 200, generated.text
+        assert generated.json() == {"plan": plan, "receipt": ok.json(), "agentVersion": "3"}
+        assert client.put(url, json=pin).json() == generated.json()
+        assert client.get(url).json() == generated.json()
+        assert client.put(url, json={**pin, "baRunId": str(uuid4())}).status_code == 409
+        assert len(calls) == 3
+
+
+def test_require_pinned_foundry_project_and_version() -> None:
+    with pytest.raises(ValueError):
+        Settings(foundry_agent_version="1")
+    with pytest.raises(ValueError):
+        Settings(
+            foundry_agent_version="latest", foundry_project_endpoint="https://qa.services.ai.azure.com/api/projects/dev"
+        )
+    with pytest.raises(ValueError):
+        Settings(foundry_agent_version="1", foundry_project_endpoint="https://example.org/api/projects/dev")

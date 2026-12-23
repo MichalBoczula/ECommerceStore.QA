@@ -1,9 +1,10 @@
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from hmac import compare_digest
 from typing import Annotated, Any, cast
 from uuid import UUID
 
+from azure.identity import ManagedIdentityCredential, get_bearer_token_provider
 from fastapi import APIRouter, Depends, FastAPI, Security
 from fastapi.security import APIKeyHeader
 from httpx2 import AsyncBaseTransport, AsyncClient
@@ -29,11 +30,13 @@ from ecommerce_store_qa.api.errors import (
 from ecommerce_store_qa.application.authoring_context import AuthoringContext, ContextService
 from ecommerce_store_qa.application.e2e_models import AuthorRequest, E2EProposal, E2EPullRequest, PublishRequest
 from ecommerce_store_qa.application.e2e_service import E2EService
+from ecommerce_store_qa.application.generation import GeneratedPlan, GenerationService
 from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanRequest
 from ecommerce_store_qa.application.planning_service import PlanningService, PreparedInput, ValidationReceipt
 from ecommerce_store_qa.application.ports import SessionRepository
 from ecommerce_store_qa.application.session_service import CaptureExchange, SessionService, canonical_json
 from ecommerce_store_qa.infrastructure.ba_handoff import BaHandoffClient
+from ecommerce_store_qa.infrastructure.foundry import FoundryPlanner
 from ecommerce_store_qa.infrastructure.github_e2e import GitHubFeaturePublisher
 from ecommerce_store_qa.infrastructure.mongo_repository import Document, MongoSessionRepository
 from ecommerce_store_qa.infrastructure.settings import Settings
@@ -45,6 +48,8 @@ def create_app(
     settings: Settings | None = None,
     repository: SessionRepository | None = None,
     *,
+    foundry_transport: AsyncBaseTransport | None = None,
+    foundry_token: Callable[[], str] | None = None,
     ba_transport: AsyncBaseTransport | None = None,
     github_transport: AsyncBaseTransport | None = None,
 ) -> FastAPI:
@@ -95,7 +100,25 @@ def create_app(
                 publisher = GitHubFeaturePublisher(github)
             contexts = ContextService(sessions, publisher)
             app.state.context_service = contexts
-            app.state.planning_service = PlanningService(sessions, contexts, handoffs)
+            planning = PlanningService(sessions, contexts, handoffs)
+            app.state.planning_service = planning
+            planner = None
+            if config.foundry_project_endpoint and config.foundry_agent_version:
+                provider = foundry_token
+                if provider is None:
+                    credential = ManagedIdentityCredential()
+                    stack.callback(credential.close)
+                    provider = get_bearer_token_provider(credential, "https://ai.azure.com/.default")
+                foundry = await stack.enter_async_context(
+                    AsyncClient(
+                        base_url=config.foundry_project_endpoint.rstrip("/") + "/",
+                        timeout=125,
+                        follow_redirects=False,
+                        transport=foundry_transport,
+                    )
+                )
+                planner = FoundryPlanner(foundry, provider, config.foundry_agent_name, config.foundry_agent_version)
+            app.state.generation_service = GenerationService(planning, planner)
             app.state.e2e_service = E2EService(sessions, handoffs, publisher)
             yield
 
@@ -160,6 +183,16 @@ def create_app(
         session_id: UUID, exchange_id: UUID, service: Annotated[SessionService, Depends(session_service)]
     ) -> ExchangeResponse:
         return ExchangeResponse.from_domain(await service.get_exchange(session_id, exchange_id))
+
+    @router.put("/{session_id}/test-plans/{plan_id}", responses=problem_responses(400, 401, 404, 409, 413, 502, 503))
+    async def generate_plan(session_id: UUID, plan_id: UUID, body: PlanRequest, request: Request) -> GeneratedPlan:
+        """Generate a functional plan for human review from a published BA process and pinned E2E context."""
+        return await cast(GenerationService, request.app.state.generation_service).generate(session_id, plan_id, body)
+
+    @router.get("/{session_id}/test-plans/{plan_id}", responses=problem_responses(400, 401, 404, 409, 503))
+    async def read_plan(session_id: UUID, plan_id: UUID, request: Request) -> GeneratedPlan:
+        """Return the saved proposal and validation receipt without invoking Foundry."""
+        return await cast(GenerationService, request.app.state.generation_service).read(session_id, plan_id)
 
     def planning_service(request: Request) -> PlanningService:
         return cast(PlanningService, request.app.state.planning_service)

@@ -15,6 +15,7 @@ class ExchangeSource(StrEnum):
     RAG = "rag"
     E2E = "e2e"
     PLANNING = "planning"
+    GENERATED_PLAN = "generated_plan"
 
 
 @dataclass(frozen=True, slots=True)

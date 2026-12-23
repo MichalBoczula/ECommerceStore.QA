@@ -79,6 +79,27 @@ Include each zero-based criterion index exactly once. A proposed criterion requi
 
 A successful check returns the input and candidate digests plus counts by status. Structural errors return 400. A stale digest, missing criterion, duplicate scenario ID or unrelated citation returns 409. This check is stateless and cannot establish semantic correctness or execution. No model invocation, approval, test execution or publication occurs.
 
+## Generate a functional plan for review
+
+Enable generation after smoke-testing the [QA Hosted Agent](https://github.com/MichalBoczula/ECommerceStore.QA.Agent).
+Set `QA_FOUNDRY_PROJECT_ENDPOINT` to the Azure AI project URL ending in
+`/api/projects/<project>` and `QA_FOUNDRY_AGENT_VERSION` to the tested positive integer.
+The name defaults to `ecommerce-quality-assurance-hosted`. Grant the QA API managed identity
+permission to invoke the agent. Leave both settings unset to keep generation disabled.
+
+In an author session, send `PUT /api/v1/sessions/{sessionId}/test-plans/{planId}`
+with a fresh plan UUID and the same JSON as the input endpoint
+(`baSessionId`, `baRunId`, `draftSha256`). QA pins the published BA process
+and E2E context, sends both to the versioned agent and checks the returned
+plan against the saved input. Review `plan`, `receipt` and `agentVersion`.
+Partial and blocked criteria need attention. Validation does not approve a plan,
+create a pull request or execute tests.
+
+Use GET on the same path to read the saved result. After success an identical PUT
+reuses it. Concurrent first attempts may both invoke the model and share the first
+saved result. Changed BA pins conflict (409). Invalid model responses (502)
+and unavailable generation (503) can be retried with the same pins.
+
 ## Author a storefront BDD test
 
 The first journey opens a phone from the catalog and verifies its details.
@@ -130,3 +151,4 @@ Pushes and manual runs on `main` publish the verified image to Docker Hub.
 Use the digest in the `image-reference` artifact for deployment.
 
 See [low-level design](docs/lld.md).
+
