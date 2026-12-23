@@ -16,6 +16,7 @@ from ecommerce_store_qa.application.e2e_models import (
     E2EUnavailableError,
     UnsupportedProposalError,
 )
+from ecommerce_store_qa.application.generation import AgentResponseError, AgentUnavailableError
 from ecommerce_store_qa.application.planning_service import PlanMismatchError
 from ecommerce_store_qa.application.session_service import (
     ExchangeConflictError,
@@ -66,6 +67,8 @@ ERRORS: dict[type[Exception], ErrorSpec] = {
     PlanMismatchError: ErrorSpec(
         409, "plan_mismatch", "Verify input digest, criterion coverage, scenario IDs and citations."
     ),
+    AgentResponseError: ErrorSpec(502, "agent_invalid_response", "Foundry returned an invalid functional plan."),
+    AgentUnavailableError: ErrorSpec(503, "agent_unavailable", "The QA planning agent is unavailable."),
     SessionNotFoundError: ErrorSpec(404, "session_not_found", "Session was not found."),
     ExchangeNotFoundError: ErrorSpec(404, "exchange_not_found", "Exchange was not found."),
     ExchangeConflictError: ErrorSpec(409, "exchange_conflict", "The exchange ID already has different content."),
