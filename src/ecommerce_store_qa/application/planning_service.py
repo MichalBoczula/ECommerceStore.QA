@@ -14,11 +14,24 @@ from ecommerce_store_qa.application.session_service import (
     SessionService,
     canonical_json,
 )
-from ecommerce_store_qa.domain.session import Exchange, ExchangeSource, Operation
+from ecommerce_store_qa.domain.session import Exchange, ExchangeSource, Operation, Session
 
 
 class PlanningReader(Protocol):
     async def read_process(self, session_id: UUID, run_id: UUID) -> PublishedProcess: ...
+
+
+async def read_published(reader: PlanningReader, session: Session, body: PlanRequest) -> PublishedProcess:
+    handoff = await reader.read_process(body.ba_session_id, body.ba_run_id)
+    if (
+        handoff.id != body.ba_run_id
+        or handoff.session_id != body.ba_session_id
+        or handoff.draft_sha256 != body.draft_sha256
+        or session.snapshot_id not in (None, handoff.draft.snapshot_id)
+        or session.jira_issue_key not in (None, handoff.jira_issue.key)
+    ):
+        raise BaHandoffError
+    return handoff
 
 
 class PlanMismatchError(Exception):
@@ -74,15 +87,7 @@ class PlanningService:
             return _prepared(existing)
         if self.reader is None:
             raise E2EUnavailableError
-        handoff = await self.reader.read_process(body.ba_session_id, body.ba_run_id)
-        if (
-            handoff.id != body.ba_run_id
-            or handoff.session_id != body.ba_session_id
-            or handoff.draft_sha256 != body.draft_sha256
-            or session.snapshot_id not in (None, handoff.draft.snapshot_id)
-            or session.jira_issue_key not in (None, handoff.jira_issue.key)
-        ):
-            raise BaHandoffError
+        handoff = await read_published(self.reader, session, body)
         e2e = await self.contexts.pin(session_id)
         try:
             context = PlanningInput(
