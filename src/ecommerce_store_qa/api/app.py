@@ -28,6 +28,7 @@ from ecommerce_store_qa.api.errors import (
     problem_responses,
 )
 from ecommerce_store_qa.application.authoring_context import AuthoringContext, ContextService
+from ecommerce_store_qa.application.contracts_v2 import FunctionalPlanV2, parse_unique_json
 from ecommerce_store_qa.application.e2e_models import AuthorRequest, E2EProposal, E2EPullRequest, PublishRequest
 from ecommerce_store_qa.application.e2e_service import E2EService
 from ecommerce_store_qa.application.generation import GeneratedPlan, GenerationService
@@ -118,7 +119,7 @@ def create_app(
                     )
                 )
                 planner = FoundryPlanner(foundry, provider, config.foundry_agent_name, config.foundry_agent_version)
-            app.state.generation_service = GenerationService(planning, planner)
+            app.state.generation_service = GenerationService(planning, planner, config.planning_v2_agent_version)
             app.state.e2e_service = E2EService(sessions, handoffs, publisher)
             yield
 
@@ -188,7 +189,7 @@ def create_app(
     async def generate_plan(
         session_id: UUID, plan_id: UUID, body: PlanRequestV2 | PlanRequest, request: Request
     ) -> GeneratedPlan:
-        """Generate a v1 plan. Version 2 prepares input only and returns 503 until agent support is enabled."""
+        """Generate a plan. New v2 calls require a matching agent pin."""
         return await cast(GenerationService, request.app.state.generation_service).generate(session_id, plan_id, body)
 
     @router.get("/{session_id}/test-plans/{plan_id}", responses=problem_responses(400, 401, 404, 409, 503))
@@ -213,10 +214,16 @@ def create_app(
     async def validate_plan(
         session_id: UUID,
         plan_id: UUID,
-        body: FunctionalPlan,
+        body: FunctionalPlanV2 | FunctionalPlan,
+        request: Request,
         service: Annotated[PlanningService, Depends(planning_service)],
     ) -> ValidationReceipt:
-        """Validate a v1 plan. A v1 candidate cannot validate against an enriched v2 input."""
+        """Validate a candidate against the pinned input without generation or storage."""
+        if isinstance(body, FunctionalPlanV2):
+            try:
+                parse_unique_json((await request.body()).decode())
+            except ValueError, RecursionError:
+                raise RequestProblem(BAD_REQUEST) from None
         return await service.validate(session_id, plan_id, body)
 
     @router.put("/{session_id}/e2e-context", responses=problem_responses(400, 401, 404, 409, 413, 503))

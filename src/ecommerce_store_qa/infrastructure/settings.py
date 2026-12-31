@@ -17,6 +17,7 @@ class Settings(BaseSettings):
         default=None, pattern=r"^https://[a-z0-9-]+\.services\.ai\.azure\.com/api/projects/[a-zA-Z0-9_-]+/?$"
     )
     foundry_agent_name: Literal["ecommerce-quality-assurance-hosted"] = "ecommerce-quality-assurance-hosted"
+    planning_v2_agent_version: str | None = Field(default=None, pattern=r"^[1-9][0-9]*$")
     foundry_agent_version: str | None = Field(default=None, pattern=r"^[1-9][0-9]*$")
 
     @model_validator(mode="after")

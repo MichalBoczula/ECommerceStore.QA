@@ -89,6 +89,8 @@ def install_error_handlers(app: FastAPI) -> None:
     async def problem(request: Request, error: Exception) -> JSONResponse:
         if isinstance(error, RequestProblem):
             spec = error.spec
+        elif isinstance(error, PlanMismatchError) and error.mismatch:
+            spec = ErrorSpec(409, "plan_mismatch", f"Criterion {error.mismatch.index}: {error.mismatch.rule}")
         elif isinstance(error, RequestValidationError):
             spec = BAD_REQUEST
         elif isinstance(error, HTTPException):

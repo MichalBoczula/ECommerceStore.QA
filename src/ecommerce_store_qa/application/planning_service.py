@@ -4,9 +4,11 @@ from uuid import UUID
 from pydantic import TypeAdapter, ValidationError
 
 from ecommerce_store_qa.application.authoring_context import AuthorSessionRequiredError, ContextService
+from ecommerce_store_qa.application.contracts_v2 import FunctionalPlanV2
 from ecommerce_store_qa.application.e2e_models import BaHandoffError, E2EModel, E2EUnavailableError
 from ecommerce_store_qa.application.evidence_models import PlanningInputV2
 from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanningInput, PlanRequest, PlanRequestV2
+from ecommerce_store_qa.application.semantics import Mismatch
 from ecommerce_store_qa.application.session_service import (
     CaptureExchange,
     ExchangeConflictError,
@@ -21,7 +23,9 @@ _CONTEXT = TypeAdapter(PlanningInputV2 | PlanningInput)
 
 
 class PlanMismatchError(Exception):
-    pass
+    def __init__(self, mismatch: Mismatch | None = None):
+        self.mismatch = mismatch
+        super().__init__("plan_mismatch")
 
 
 class PreparedInput(E2EModel):
@@ -111,12 +115,19 @@ class PlanningService:
         capture = CaptureExchange(ExchangeSource.PLANNING, _json(body), _json(context), None)
         return _prepared(await self.sessions.capture(session_id, plan_id, capture))
 
-    async def validate(self, session_id: UUID, plan_id: UUID, plan: FunctionalPlan) -> ValidationReceipt:
+    async def validate(
+        self, session_id: UUID, plan_id: UUID, plan: FunctionalPlanV2 | FunctionalPlan
+    ) -> ValidationReceipt:
         prepared = _prepared(await self.sessions.get_exchange(session_id, plan_id))
-        if isinstance(prepared.context, PlanningInputV2) or prepared.input_sha256 != plan.input_sha256:
+        if (
+            isinstance(prepared.context, PlanningInputV2) != isinstance(plan, FunctionalPlanV2)
+            or prepared.input_sha256 != plan.input_sha256
+        ):
             raise PlanMismatchError
         try:
             plan.validate_against(prepared.context)
+        except Mismatch as error:
+            raise PlanMismatchError(error) from None
         except ValueError:
             raise PlanMismatchError from None
         statuses = [c.status for c in plan.criteria]
