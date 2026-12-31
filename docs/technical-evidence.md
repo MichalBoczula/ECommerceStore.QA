@@ -2,8 +2,9 @@
 
 The internal async function `read_technical_evidence(reader, session, body)` returns
 the published BA process and a `TechnicalEvidence` projection for Products
-`GET /mobile-phones`. This is the first part of QA Technical Evidence Enrichment.
-Public planning endpoints still use the original input and make no extra requests.
+`GET /mobile-phones`. The [planning input endpoint](../README.md#prepare-enriched-input-for-products)
+uses this reader only for new version 2 inputs. The planning service saves the
+projection alongside the original draft and E2E pins. Version 1 keeps the original read path.
 
 Pass an author session, the three existing BA pins in a PlanRequest and a
 BaHandoffClient configured for the trusted BA origin. The reader verifies

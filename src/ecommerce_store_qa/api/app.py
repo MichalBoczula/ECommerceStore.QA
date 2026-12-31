@@ -31,7 +31,7 @@ from ecommerce_store_qa.application.authoring_context import AuthoringContext, C
 from ecommerce_store_qa.application.e2e_models import AuthorRequest, E2EProposal, E2EPullRequest, PublishRequest
 from ecommerce_store_qa.application.e2e_service import E2EService
 from ecommerce_store_qa.application.generation import GeneratedPlan, GenerationService
-from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanRequest
+from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanRequest, PlanRequestV2
 from ecommerce_store_qa.application.planning_service import PlanningService, PreparedInput, ValidationReceipt
 from ecommerce_store_qa.application.ports import SessionRepository
 from ecommerce_store_qa.application.session_service import CaptureExchange, SessionService, canonical_json
@@ -185,8 +185,10 @@ def create_app(
         return ExchangeResponse.from_domain(await service.get_exchange(session_id, exchange_id))
 
     @router.put("/{session_id}/test-plans/{plan_id}", responses=problem_responses(400, 401, 404, 409, 413, 502, 503))
-    async def generate_plan(session_id: UUID, plan_id: UUID, body: PlanRequest, request: Request) -> GeneratedPlan:
-        """Generate a functional plan for human review from a published BA process and pinned E2E context."""
+    async def generate_plan(
+        session_id: UUID, plan_id: UUID, body: PlanRequestV2 | PlanRequest, request: Request
+    ) -> GeneratedPlan:
+        """Generate a v1 plan. Version 2 prepares input only and returns 503 until agent support is enabled."""
         return await cast(GenerationService, request.app.state.generation_service).generate(session_id, plan_id, body)
 
     @router.get("/{session_id}/test-plans/{plan_id}", responses=problem_responses(400, 401, 404, 409, 503))
@@ -201,10 +203,10 @@ def create_app(
     async def prepare_plan_input(
         session_id: UUID,
         plan_id: UUID,
-        body: PlanRequest,
+        body: PlanRequestV2 | PlanRequest,
         service: Annotated[PlanningService, Depends(planning_service)],
     ) -> PreparedInput:
-        """Pin the complete BA process and the E2E authoring revision for a functional test plan."""
+        """Pin BA and E2E inputs. Set planningVersion to 2 for Products browse technical evidence."""
         return await service.prepare(session_id, plan_id, body)
 
     @router.post("/{session_id}/test-plans/{plan_id}/validate", responses=problem_responses(400, 401, 404, 409, 503))
@@ -214,7 +216,7 @@ def create_app(
         body: FunctionalPlan,
         service: Annotated[PlanningService, Depends(planning_service)],
     ) -> ValidationReceipt:
-        """Check structure and source mapping without approving, publishing or executing a plan."""
+        """Validate a v1 plan. A v1 candidate cannot validate against an enriched v2 input."""
         return await service.validate(session_id, plan_id, body)
 
     @router.put("/{session_id}/e2e-context", responses=problem_responses(400, 401, 404, 409, 413, 503))

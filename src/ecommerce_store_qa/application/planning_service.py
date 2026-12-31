@@ -1,12 +1,12 @@
 from hashlib import sha256
-from typing import Protocol
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from ecommerce_store_qa.application.authoring_context import AuthorSessionRequiredError, ContextService
 from ecommerce_store_qa.application.e2e_models import BaHandoffError, E2EModel, E2EUnavailableError
-from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanningInput, PlanRequest, PublishedProcess
+from ecommerce_store_qa.application.evidence_models import PlanningInputV2
+from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanningInput, PlanRequest, PlanRequestV2
 from ecommerce_store_qa.application.session_service import (
     CaptureExchange,
     ExchangeConflictError,
@@ -14,24 +14,10 @@ from ecommerce_store_qa.application.session_service import (
     SessionService,
     canonical_json,
 )
-from ecommerce_store_qa.domain.session import Exchange, ExchangeSource, Operation, Session
+from ecommerce_store_qa.application.technical_evidence import EvidenceReader, read_published, read_technical_evidence
+from ecommerce_store_qa.domain.session import Exchange, ExchangeSource, Operation
 
-
-class PlanningReader(Protocol):
-    async def read_process(self, session_id: UUID, run_id: UUID) -> PublishedProcess: ...
-
-
-async def read_published(reader: PlanningReader, session: Session, body: PlanRequest) -> PublishedProcess:
-    handoff = await reader.read_process(body.ba_session_id, body.ba_run_id)
-    if (
-        handoff.id != body.ba_run_id
-        or handoff.session_id != body.ba_session_id
-        or handoff.draft_sha256 != body.draft_sha256
-        or session.snapshot_id not in (None, handoff.draft.snapshot_id)
-        or session.jira_issue_key not in (None, handoff.jira_issue.key)
-    ):
-        raise BaHandoffError
-    return handoff
+_CONTEXT = TypeAdapter(PlanningInputV2 | PlanningInput)
 
 
 class PlanMismatchError(Exception):
@@ -40,7 +26,7 @@ class PlanMismatchError(Exception):
 
 class PreparedInput(E2EModel):
     input_sha256: str
-    context: PlanningInput
+    context: PlanningInputV2 | PlanningInput
 
 
 class ValidationReceipt(E2EModel):
@@ -59,21 +45,26 @@ def _prepared(exchange: Exchange) -> PreparedInput:
     if exchange.source != ExchangeSource.PLANNING:
         raise ExchangeConflictError
     try:
-        context = PlanningInput.model_validate_json(exchange.response_json)
+        context = _CONTEXT.validate_json(exchange.response_json)
     except ValidationError:
         raise ExchangeConflictError from None
-    if exchange.request_json != _json(context.ba):
+    pins = context.ba.model_dump(mode="json", by_alias=True)
+    if isinstance(context, PlanningInputV2):
+        pins["planningVersion"] = context.planning_version
+        if _json(context) != exchange.response_json:
+            raise ExchangeConflictError
+    if exchange.request_json != canonical_json(pins):
         raise ExchangeConflictError
     return PreparedInput(input_sha256=sha256(exchange.response_json.encode()).hexdigest(), context=context)
 
 
 class PlanningService:
-    def __init__(self, sessions: SessionService, contexts: ContextService, reader: PlanningReader | None) -> None:
+    def __init__(self, sessions: SessionService, contexts: ContextService, reader: EvidenceReader | None) -> None:
         self.sessions = sessions
         self.contexts = contexts
         self.reader = reader
 
-    async def prepare(self, session_id: UUID, plan_id: UUID, body: PlanRequest) -> PreparedInput:
+    async def prepare(self, session_id: UUID, plan_id: UUID, body: PlanRequestV2 | PlanRequest) -> PreparedInput:
         session = await self.sessions.get(session_id)
         if session.operation != Operation.AUTHOR:
             raise AuthorSessionRequiredError
@@ -87,11 +78,17 @@ class PlanningService:
             return _prepared(existing)
         if self.reader is None:
             raise E2EUnavailableError
-        handoff = await read_published(self.reader, session, body)
+        evidence = None
+        if isinstance(body, PlanRequestV2):
+            pins = body.pins()
+            handoff, evidence = await read_technical_evidence(self.reader, session, pins)
+        else:
+            pins = body
+            handoff = await read_published(self.reader, session, pins)
         e2e = await self.contexts.pin(session_id)
         try:
             context = PlanningInput(
-                ba=body,
+                ba=pins,
                 jira_issue_key=handoff.jira_issue.key,
                 service=handoff.request.service,
                 method=handoff.request.method,
@@ -101,6 +98,14 @@ class PlanningService:
                 template_version=e2e.template_version,
                 template_sha256=e2e.template_sha256,
             )
+            if evidence is not None:
+                context = PlanningInputV2.model_validate(
+                    {
+                        **context.model_dump(mode="json", by_alias=True),
+                        "planningVersion": 2,
+                        "technicalEvidence": evidence,
+                    }
+                )
         except ValidationError:
             raise BaHandoffError from None
         capture = CaptureExchange(ExchangeSource.PLANNING, _json(body), _json(context), None)
@@ -108,7 +113,7 @@ class PlanningService:
 
     async def validate(self, session_id: UUID, plan_id: UUID, plan: FunctionalPlan) -> ValidationReceipt:
         prepared = _prepared(await self.sessions.get_exchange(session_id, plan_id))
-        if prepared.input_sha256 != plan.input_sha256:
+        if isinstance(prepared.context, PlanningInputV2) or prepared.input_sha256 != plan.input_sha256:
             raise PlanMismatchError
         try:
             plan.validate_against(prepared.context)

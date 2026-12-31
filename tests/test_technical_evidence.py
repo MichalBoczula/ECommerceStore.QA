@@ -2,20 +2,29 @@
 
 import asyncio
 import json
+from base64 import b64encode
+from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from httpx2 import AsyncClient, MockTransport, Request, Response
+from pydantic import AnyHttpUrl, SecretStr
+from test_sessions import MemoryRepository
 
+from ecommerce_store_qa.api.app import create_app
 from ecommerce_store_qa.application.e2e_models import BaHandoffError, E2EUnavailableError
 from ecommerce_store_qa.application.evidence_models import EvidenceExchange, TechnicalEvidence
 from ecommerce_store_qa.application.planning_models import PlanRequest, PublishedProcess
-from ecommerce_store_qa.application.session_service import ExchangeTooLargeError
+from ecommerce_store_qa.application.session_service import MAX_EXCHANGE_BYTES, ExchangeTooLargeError, canonical_json
 from ecommerce_store_qa.application.technical_evidence import project_evidence, read_technical_evidence
 from ecommerce_store_qa.domain.session import Operation, Session
 from ecommerce_store_qa.infrastructure.ba_handoff import BaHandoffClient
+from ecommerce_store_qa.infrastructure.settings import Settings
 
 type Payload = dict[str, Any]
 type Pair = tuple[Payload, Payload]
@@ -353,3 +362,193 @@ def test_missing_fact_reports_gap(pair: Pair) -> None:
     record = pair[1]["response"]["scenarios"][1]
     record["content"] = record["content"].replace("ErrorMessage", "Unknown")
     assert _read(pair).gaps[0].code == "unlinked_case"
+
+
+ROOT = "/api/v1/sessions"
+HEADERS = {"X-Api-Key": "test-key"}
+
+
+def _author(client: TestClient) -> str:
+    return client.post(ROOT, json={"operation": "author", "snapshotId": "snap", "jiraIssueKey": "TEST-1"}).json()["id"]
+
+
+def _pins(pair: Pair) -> Payload:
+    h, _ = pair
+    return {"baRunId": h["id"], "baSessionId": h["sessionId"], "draftSha256": h["draftSha256"]}
+
+
+def _app(pair: Pair, store: MemoryRepository, reads: list[str]) -> FastAPI:
+    h, x = pair
+    settings = Settings(
+        api_key=SecretStr("test-key"),
+        ba_api_key=SecretStr("ba"),
+        ba_api_url=AnyHttpUrl("https://ba.example"),
+        e2e_github_token=SecretStr("github"),
+        foundry_project_endpoint="https://qa.services.ai.azure.com/api/projects/dev",
+        foundry_agent_version="1",
+    )
+
+    def ba(request: Request) -> Response:
+        reads.append(request.url.path)
+        return Response(200, json=h if request.url.path.endswith("/handoff") else x)
+
+    def github(request: Request) -> Response:
+        reads.append(request.url.path)
+        if request.url.path.endswith("/heads/main"):
+            return Response(200, json={"object": {"sha": "b" * 40}})
+        path = request.url.path.split("/contents/")[1]
+        return Response(
+            200,
+            json={
+                "type": "file",
+                "path": path,
+                "sha": "b" * 40,
+                "encoding": "base64",
+                "content": b64encode(b"Version: 1.1.0").decode(),
+            },
+        )
+
+    def unexpected(_: Request) -> Response:
+        pytest.fail("A v2 input must never reach the v1 agent")
+
+    return create_app(
+        settings,
+        store,
+        ba_transport=MockTransport(ba),
+        github_transport=MockTransport(github),
+        foundry_transport=MockTransport(unexpected),
+        foundry_token=lambda: "test-only",
+    )
+
+
+def test_planning_versions_and_offline_replay(pair: Pair) -> None:
+    h, x = pair
+    h["sessionId"] = x["sessionId"] = str(UUID(int=1))
+    h["id"] = str(UUID(int=2))
+    h["draft"]["evidenceExchangeId"] = x["id"] = str(UUID(int=3))
+    pins = _pins(pair)
+    enriched = {**pins, "planningVersion": 2}
+    store = MemoryRepository()
+    reads: list[str] = []
+    with TestClient(_app(pair, store, reads), headers=HEADERS) as client:
+        session = _author(client)
+        old = f"{ROOT}/{session}/test-plans/{uuid4()}/input"
+        first = client.put(old, json=pins)
+        assert first.status_code == 200, first.text
+        # Calculated on main before the v2 change, with the same deterministic BA and E2E fixture.
+        assert first.json()["inputSha256"] == "cae420bb8cf442b21fff611f1fbaa4344747d3ee9480c88840239fcfa8c495e6"
+        assert len(reads) == 9
+        reads.clear()
+        assert client.put(old, json=enriched).status_code == 409
+        assert not reads
+        plan_id = uuid4()
+        plan = f"{ROOT}/{session}/test-plans/{plan_id}"
+        url = plan + "/input"
+        saved = client.put(url, json=enriched)
+        assert saved.status_code == 200, saved.text
+        assert reads == [
+            f"{ROOT}/{h['sessionId']}/runs/{h['id']}/handoff",
+            f"{ROOT}/{h['sessionId']}/exchanges/{x['id']}",
+        ]
+        context = saved.json()["context"]
+        evidence = context["technicalEvidence"]
+        assert evidence["exchangeId"] == x["id"] and evidence["snapshotId"] == "snap"
+        assert len(evidence["cases"]) == 4 and not evidence["gaps"]
+        assert "DO_NOT_FORWARD" not in saved.text
+        assert context == {**first.json()["context"], "planningVersion": 2, "technicalEvidence": evidence}
+        assert saved.json()["inputSha256"] == sha256(canonical_json(context).encode()).hexdigest()
+        exchange = client.get(f"{ROOT}/{session}/exchanges/{plan_id}").json()
+        assert exchange["request"] == enriched and exchange["response"] == context
+        assert exchange["source"] == "planning"
+        reads.clear()
+        assert client.put(url, json=pins).status_code == 409
+        assert client.put(url, json={**enriched, "draftSha256": "a" * 64}).status_code == 409
+        assert client.put(plan, json=pins).status_code == 409
+        assert client.put(plan, json=enriched).status_code == 503
+        assert client.get(plan).status_code == 404
+        blocked = {"criterionIndex": 0, "status": "blocked", "scenarios": [], "gaps": ["missing fixture"]}
+        assert (
+            client.post(
+                plan + "/validate", json={"inputSha256": saved.json()["inputSha256"], "criteria": [blocked]}
+            ).status_code
+            == 409
+        )
+        assert not reads
+    with TestClient(create_app(Settings(api_key=SecretStr("test-key")), store), headers=HEADERS) as restarted:
+        assert restarted.put(url, json=enriched).content == saved.content
+        assert restarted.put(old, json=pins).content == first.content
+        key = (UUID(session), plan_id)
+        original = store.exchanges[key]
+        context["technicalEvidence"]["snapshotId"] = "wrong"
+        store.exchanges[key] = replace(original, response_json=canonical_json(context))
+        assert restarted.put(url, json=enriched).status_code == 409
+        store.exchanges[key] = replace(original, request_json=canonical_json(pins))
+        assert restarted.put(url, json=pins).status_code == 409
+
+
+def test_strict_version_and_openapi(pair: Pair) -> None:
+    reads: list[str] = []
+    with TestClient(_app(pair, MemoryRepository(), reads), headers=HEADERS) as client:
+        url = f"{ROOT}/{_author(client)}/test-plans/{uuid4()}"
+        pins = _pins(pair)
+        for endpoint in [url, url + "/input"]:
+            for bad in (None, 1, 3, "2", 2.0, True):
+                assert client.put(endpoint, json={**pins, "planningVersion": bad}).status_code == 400
+            for extra in ("technicalEvidence", "url", "planning_version"):
+                assert client.put(endpoint, json={**pins, "planningVersion": 2, extra: 2}).status_code == 400
+        assert not reads
+        schema = client.get("/openapi.json").json()
+        operation = schema["paths"][ROOT + "/{session_id}/test-plans/{plan_id}/input"]["put"]
+        choices = operation["requestBody"]["content"]["application/json"]["schema"]["anyOf"]
+        assert {v["$ref"].split("/")[-1] for v in choices} == {"PlanRequest", "PlanRequestV2"}
+        models = schema["components"]["schemas"]
+        assert models["PlanRequestV2"]["properties"]["planningVersion"]["const"] == 2
+        assert "technicalEvidence" in models["PlanningInputV2"]["required"]
+        assert "planningVersion" not in models["PlanningInput"]["properties"]
+
+
+def test_invalid_exchange_does_not_pin_e2e_or_save_planning(pair: Pair) -> None:
+    reads: list[str] = []
+    store = MemoryRepository()
+    pair[1]["response"]["service"] = "other"
+    with TestClient(_app(pair, store, reads), headers=HEADERS) as client:
+        url = f"{ROOT}/{_author(client)}/test-plans/{uuid4()}/input"
+        assert client.put(url, json={**_pins(pair), "planningVersion": 2}).status_code == 409
+        assert len(reads) == 2 and not store.exchanges
+
+
+def test_exact_v2_exchange_size_limit(pair: Pair) -> None:
+    store = MemoryRepository()
+    body = {**_pins(pair), "planningVersion": 2}
+    draft = pair[0]["draft"]
+    draft["limitations"] = ["x"]
+    with TestClient(_app(pair, store, []), headers=HEADERS) as client:
+        session = UUID(_author(client))
+        base = f"{ROOT}/{session}/test-plans"
+        first = uuid4()
+        assert client.put(f"{base}/{first}/input", json=body).status_code == 200
+        saved = store.exchanges[session, first]
+        remaining = MAX_EXCHANGE_BYTES - len((saved.request_json + saved.response_json).encode())
+        draft["limitations"][0] += "x" * remaining
+        assert client.put(f"{base}/{uuid4()}/input", json=body).status_code == 200
+        draft["limitations"][0] += "x"
+        oversized = uuid4()
+        assert client.put(f"{base}/{oversized}/input", json=body).status_code == 413
+        assert (session, oversized) not in store.exchanges
+
+
+def test_exact_projection_size_limit(pair: Pair) -> None:
+    store = MemoryRepository()
+    body = {**_pins(pair), "planningVersion": 2}
+    rule = pair[1]["response"]["validationRules"][0]
+    with TestClient(_app(pair, store, []), headers=HEADERS) as client:
+        session = UUID(_author(client))
+        base = f"{ROOT}/{session}/test-plans"
+        first = client.put(f"{base}/{uuid4()}/input", json=body)
+        projection = first.json()["context"]["technicalEvidence"]
+        rule["description"] += "x" * (64 * 1024 - len(canonical_json(projection).encode()))
+        assert client.put(f"{base}/{uuid4()}/input", json=body).status_code == 200
+        rule["description"] += "x"
+        oversized = uuid4()
+        assert client.put(f"{base}/{oversized}/input", json=body).status_code == 413
+        assert (session, oversized) not in store.exchanges

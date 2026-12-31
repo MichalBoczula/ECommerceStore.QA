@@ -60,6 +60,40 @@ Content-Type: application/json
 
 QA checks the BA publication, session pins, operation-specific OpenAPI reference, process references and citations. It pins the E2E context automatically. The response includes `inputSha256` and `context` with the operation, process, all criteria, evidence locators, limitations, open questions and E2E revision. Use the same session's `e2e-context` endpoint for the seven files. A retry returns the saved input. Changed input under the same plan ID returns 409. The server reserves the `planning` exchange source.
 
+### Prepare enriched input for Products
+
+For Products `GET /mobile-phones`, choose a **new plan UUID** in the same author session
+to keep the E2E revision unchanged. PUT the following body to the same `/input` endpoint
+after replacing the three BA pins.
+
+```json
+{
+  "baSessionId": "<BA session UUID>",
+  "baRunId": "<BA run UUID>",
+  "draftSha256": "<approved BA digest>",
+  "planningVersion": 2
+}
+```
+
+Omit `planningVersion` for the original v1 contract. Only the integer 2 selects v2.
+QA reads the approved draft's captured exchange from BA and adds
+`context.planningVersion` and [`context.technicalEvidence`](docs/technical-evidence.md).
+The three pins in `context.ba` stay unchanged. The digest covers the entire canonical
+context, including the projection. No model runs during preparation.
+
+Repeat the same PUT to recover the saved input without BA or GitHub. GET
+`/api/v1/sessions/{sessionId}/exchanges/{planId}` reads the saved request and context.
+Changing versions or BA pins under the same plan ID returns 409. Invalid version
+values or extra client-supplied evidence return 400. An unsupported operation or
+inconsistent evidence returns 409. The projection limit is 64 KiB and the combined
+planning exchange limit is 256 KiB. Exceeding either returns 413.
+
+This release supports v2 **input review only**. A v2 PUT on the generation route
+prepares or reuses the input and returns 503 without calling the v1 agent.
+A v1 candidate submitted to `/validate` against a v2 input returns 409.
+
+### Validate a v1 candidate
+
 Submit a candidate to the following validation endpoint. The example assumes a single criterion whose only scenario requires an unavailable fixture.
 
 ```http
@@ -79,7 +113,7 @@ Include each zero-based criterion index exactly once. A proposed criterion requi
 
 A successful check returns the input and candidate digests plus counts by status. Structural errors return 400. A stale digest, missing criterion, duplicate scenario ID or unrelated citation returns 409. This check is stateless and cannot establish semantic correctness or execution. No model invocation, approval, test execution or publication occurs.
 
-## Generate a functional plan for review
+## Generate a v1 functional plan for review
 
 Enable generation after smoke-testing the [QA Hosted Agent](https://github.com/MichalBoczula/ECommerceStore.QA.Agent).
 Set `QA_FOUNDRY_PROJECT_ENDPOINT` to the Azure AI project URL ending in

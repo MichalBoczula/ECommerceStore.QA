@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, StringConstraints, model_validator
+from pydantic import ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from ecommerce_store_qa.application.e2e_models import E2EModel, JiraIssue
 
@@ -112,6 +112,22 @@ class PlanRequest(StrictModel):
     ba_session_id: UUID
     ba_run_id: UUID
     draft_sha256: Digest
+
+
+class PlanRequestV2(PlanRequest):
+    model_config = ConfigDict(validate_by_name=False, validate_by_alias=True)
+    planning_version: Literal[2]
+
+    @field_validator("planning_version", mode="before")
+    @classmethod
+    def exact_version(cls, value: object) -> object:
+        # Literal[2] alone also accepts the floating-point value 2.0.
+        if type(value) is not int:
+            raise ValueError("Expected integer planningVersion")
+        return value
+
+    def pins(self) -> PlanRequest:
+        return PlanRequest(ba_session_id=self.ba_session_id, ba_run_id=self.ba_run_id, draft_sha256=self.draft_sha256)
 
 
 class PlanningInput(StrictModel):
