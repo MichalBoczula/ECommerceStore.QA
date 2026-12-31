@@ -3,11 +3,14 @@
 import asyncio
 import json
 from base64 import b64encode
+from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from fastapi import FastAPI
@@ -377,7 +380,13 @@ def _pins(pair: Pair) -> Payload:
     return {"baRunId": h["id"], "baSessionId": h["sessionId"], "draftSha256": h["draftSha256"]}
 
 
-def _app(pair: Pair, store: MemoryRepository, reads: list[str]) -> FastAPI:
+def _app(
+    pair: Pair,
+    store: MemoryRepository,
+    reads: list[str],
+    agent: Callable[[Request], Response] | None = None,
+    version: str | None = None,
+) -> FastAPI:
     h, x = pair
     settings = Settings(
         api_key=SecretStr("test-key"),
@@ -386,6 +395,7 @@ def _app(pair: Pair, store: MemoryRepository, reads: list[str]) -> FastAPI:
         e2e_github_token=SecretStr("github"),
         foundry_project_endpoint="https://qa.services.ai.azure.com/api/projects/dev",
         foundry_agent_version="1",
+        planning_v2_agent_version=version,
     )
 
     def ba(request: Request) -> Response:
@@ -416,7 +426,7 @@ def _app(pair: Pair, store: MemoryRepository, reads: list[str]) -> FastAPI:
         store,
         ba_transport=MockTransport(ba),
         github_transport=MockTransport(github),
-        foundry_transport=MockTransport(unexpected),
+        foundry_transport=MockTransport(agent or unexpected),
         foundry_token=lambda: "test-only",
     )
 
@@ -552,3 +562,99 @@ def test_exact_projection_size_limit(pair: Pair) -> None:
         oversized = uuid4()
         assert client.put(f"{base}/{oversized}/input", json=body).status_code == 413
         assert (session, oversized) not in store.exchanges
+
+
+def _candidate(digest: str) -> dict[str, Any]:
+    candidate = json.loads((Path(__file__).parent / "fixtures/model-plan-v2.json").read_text())
+    for s in candidate["criteria"][0]["scenarios"]:
+        s["assertions"] = [f"{c['field']} {c['check']} {c['expectedJson']}" for c in s["checks"]]
+    return dict(inputSha256=digest, planningVersion=2, **candidate)
+
+
+def test_v2_generation_validate_replay_and_tamper(pair: Pair) -> None:
+    store = MemoryRepository()
+    reads: list[str] = []
+
+    def agent(request: Request) -> Response:
+        reads.append("agent")
+        body = json.loads(request.content)
+        assert not body["store"] and not body["stream"]
+        prepared = json.loads(body["input"])["preparedInput"]
+        plan = _candidate(prepared["inputSha256"])
+        part = {"type": "output_text", "text": json.dumps(plan)}
+        return Response(
+            200, json={"status": "completed", "output": [{"type": "message", "role": "assistant", "content": [part]}]}
+        )
+
+    pins = {**_pins(pair), "planningVersion": 2}
+    with TestClient(_app(pair, store, reads, agent, "1"), headers=HEADERS) as client:
+        session = _author(client)
+        plan_id = uuid4()
+        url = f"{ROOT}/{session}/test-plans/{plan_id}"
+        prepared = client.put(url + "/input", json=pins).json()
+        reads.clear()
+        plan = _candidate(prepared["inputSha256"])
+        receipt = client.post(url + "/validate", json=plan)
+        assert receipt.status_code == 200, receipt.text
+        assert receipt.json()["planSha256"] == sha256(canonical_json(plan).encode()).hexdigest()
+        assert client.get(url).status_code == 404
+        bad = deepcopy(plan)
+        scenario = bad["criteria"][0]["scenarios"][0]
+        scenario["assertions"][0] = "forged"
+        assert client.post(url + "/validate", json=bad).status_code == 409
+        scenario["assertions"][0] = "status equals 400"
+        scenario["sourceIds"] = ["result0"]
+        error = client.post(url + "/validate", json=bad)
+        assert error.status_code == 409 and "historical_variant" in error.text
+        assert not reads
+        result = client.put(url, json=pins)
+        assert result.status_code == 200, result.text
+        assert result.json() == dict(plan=plan, receipt=receipt.json(), agentVersion="1")
+        assert reads == ["agent"]
+    with TestClient(create_app(Settings(api_key=SecretStr("test-key")), store), headers=HEADERS) as client:
+        assert client.get(url).json() == result.json()
+        assert client.put(url, json=pins).json() == result.json()
+        key = (UUID(session), uuid5(plan_id, "qa-generated-plan-v1"))
+        saved = store.exchanges[key]
+        tampered = result.json()
+        tampered["plan"] = bad
+        tampered["receipt"]["planSha256"] = sha256(canonical_json(bad).encode()).hexdigest()
+        store.exchanges[key] = replace(saved, response_json=canonical_json(tampered))
+        assert client.get(url).status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("plan_mismatch", 502),
+        ("invalid_schema", 502),
+        ("model_timeout", 503),
+        ("unknown", 503),
+        ("wrong_pin", 503),
+        ("bad_candidate", 502),
+    ],
+)
+def test_v2_agent_failure_never_persists(pair: Pair, code: str, expected: int) -> None:
+    calls: list[str] = []
+
+    def agent(request: Request) -> Response:
+        calls.append("agent")
+        if code == "bad_candidate":
+            digest = json.loads(json.loads(request.content)["input"])["preparedInput"]["inputSha256"]
+            plan = _candidate(digest)
+            plan["criteria"][0]["scenarios"][0]["checks"].pop()
+            plan["criteria"][0]["scenarios"][0]["assertions"].pop()
+            part = {"type": "output_text", "text": json.dumps(plan)}
+            return Response(
+                200,
+                json={"status": "completed", "output": [{"type": "message", "role": "assistant", "content": [part]}]},
+            )
+        return Response(500, json={"metadata": {"qa_error_code": code}, "message": "PRIVATE_MODEL_TEXT"})
+
+    version = "2" if code == "wrong_pin" else "1"
+    with TestClient(_app(pair, MemoryRepository(), [], agent, version), headers=HEADERS) as client:
+        url = f"{ROOT}/{_author(client)}/test-plans/{uuid4()}"
+        result = client.put(url, json={**_pins(pair), "planningVersion": 2})
+        assert result.status_code == expected and "PRIVATE_MODEL_TEXT" not in result.text
+        assert client.get(url).status_code == 404
+        assert calls == ([] if code == "wrong_pin" else ["agent"])

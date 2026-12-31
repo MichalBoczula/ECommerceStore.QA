@@ -88,9 +88,27 @@ values or extra client-supplied evidence return 400. An unsupported operation or
 inconsistent evidence returns 409. The projection limit is 64 KiB and the combined
 planning exchange limit is 256 KiB. Exceeding either returns 413.
 
-This release supports v2 **input review only**. A v2 PUT on the generation route
-prepares or reuses the input and returns 503 without calling the v1 agent.
-A v1 candidate submitted to `/validate` against a v2 input returns 409.
+### Validate a v2 candidate
+
+POST the complete plan to the same `/validate` route as v1. Include integer
+`planningVersion: 2` and the saved input digest. Each scenario adds int32
+`amount`, `technicalSourceIds`, `readiness` and ordered `checks`. Each check
+contains `field`, `check` and a JSON value encoded as text in `expectedJson`.
+The API recomputes display assertions as these three fields joined by single
+spaces with canonical JSON. It independently verifies the response schema,
+ordered UUID and photo rows, exact rejection variants, BDD table facts and
+fixture requirements. Ambiguous cases require gaps. Review fixture isolation,
+database ordering and narrative claims separately.
+
+Validation returns 409 for mismatched versions, digests, citations, display text
+or semantic checks. It never writes a plan. The generation and GET routes apply
+the same rules. GET also verifies the saved receipt. Only new v2 generation
+requires `QA_PLANNING_V2_AGENT_VERSION` to equal the tested
+`QA_FOUNDRY_AGENT_VERSION`. Leave the former unset until promotion. A missing
+or different pin returns 503 after input preparation. Saved plans remain
+readable with generation disabled. Agent validation failures
+(`metadata.qa_error_code` of `plan_mismatch` or `invalid_schema`) return 502
+without persisting a candidate. Unknown HTTP failures return 503.
 
 ### Validate a v1 candidate
 
@@ -113,7 +131,7 @@ Include each zero-based criterion index exactly once. A proposed criterion requi
 
 A successful check returns the input and candidate digests plus counts by status. Structural errors return 400. A stale digest, missing criterion, duplicate scenario ID or unrelated citation returns 409. This check is stateless and cannot establish semantic correctness or execution. No model invocation, approval, test execution or publication occurs.
 
-## Generate a v1 functional plan for review
+## Generate a functional plan for review
 
 Enable generation after smoke-testing the [QA Hosted Agent](https://github.com/MichalBoczula/ECommerceStore.QA.Agent).
 Set `QA_FOUNDRY_PROJECT_ENDPOINT` to the Azure AI project URL ending in
@@ -123,7 +141,7 @@ permission to invoke the agent. Leave both settings unset to keep generation dis
 
 In an author session, send `PUT /api/v1/sessions/{sessionId}/test-plans/{planId}`
 with a fresh plan UUID and the same JSON as the input endpoint
-(`baSessionId`, `baRunId`, `draftSha256`). QA pins the published BA process
+(`baSessionId`, `baRunId`, `draftSha256` and, for v2 only, `planningVersion: 2`). QA pins the published BA process
 and E2E context, sends both to the versioned agent and checks the returned
 plan against the saved input. Review `plan`, `receipt` and `agentVersion`.
 Partial and blocked criteria need attention. Validation does not approve a plan,

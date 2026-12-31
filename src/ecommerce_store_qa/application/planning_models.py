@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
 from pydantic import ConfigDict, Field, StringConstraints, field_validator, model_validator
@@ -190,10 +190,10 @@ class Scenario(StrictModel):
     assertions: list[Text] = Field(min_length=1)
 
 
-class CriterionPlan(StrictModel):
+class CriterionFields[S: Scenario](StrictModel):
     criterion_index: int = Field(strict=True, ge=0)
     status: Literal["proposed", "partial", "blocked"]
-    scenarios: list[Scenario]
+    scenarios: list[S]
     gaps: list[Text]
 
     @model_validator(mode="after")
@@ -203,9 +203,13 @@ class CriterionPlan(StrictModel):
         return self
 
 
-class FunctionalPlan(StrictModel):
+class CriterionPlan(CriterionFields[Scenario]):
+    pass
+
+
+class PlanFields[C: CriterionFields[Any]](StrictModel):
     input_sha256: Digest
-    criteria: list[CriterionPlan] = Field(min_length=1)
+    criteria: list[C] = Field(min_length=1)
 
     def validate_against(self, context: PlanningInput) -> None:
         criteria = context.draft.process.acceptance_criteria
@@ -218,3 +222,7 @@ class FunctionalPlan(StrictModel):
                 if scenario.scenario_id in seen or not set(scenario.source_ids) <= allowed:
                     raise ValueError("Duplicate scenario or unrelated evidence")
                 seen.add(scenario.scenario_id)
+
+
+class FunctionalPlan(PlanFields[CriterionPlan]):
+    pass
