@@ -3,10 +3,10 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, JsonValue, StrictInt
+from pydantic import Field, JsonValue, StrictInt, model_validator
 
 from ecommerce_store_qa.application.e2e_models import E2EModel
-from ecommerce_store_qa.application.planning_models import Evidence, Operation, StrictModel, Text
+from ecommerce_store_qa.application.planning_models import Evidence, Operation, PlanningInput, StrictModel, Text
 
 
 class Lookup(Operation):
@@ -105,3 +105,32 @@ class TechnicalEvidence(StrictModel):
     rules: list[Rule]
     cases: list[Case]
     gaps: list[Gap]
+
+
+class PlanningInputV2(PlanningInput):
+    planning_version: Literal[2]
+    technical_evidence: TechnicalEvidence
+
+    @model_validator(mode="after")
+    def verify_evidence(self) -> PlanningInputV2:
+        evidence = self.technical_evidence
+        if (
+            (self.service, self.method, self.path) != ("products", "GET", "/mobile-phones")
+            or evidence.exchange_id != self.draft.evidence_exchange_id
+            or evidence.snapshot_id != self.draft.snapshot_id
+        ):
+            raise ValueError("Mismatched evidence pins")
+        sources = {s.id: s.path for s in self.draft.sources}
+        if sources.get(evidence.contract_source_id) != "sources/openapi.json#/paths/~1mobile-phones/get":
+            raise ValueError("Mismatched operation source")
+        criteria = self.draft.process.acceptance_criteria
+        for item in [*evidence.cases, *evidence.gaps]:
+            if not 0 <= item.criterion_index < len(criteria):
+                raise ValueError("Unknown evidence criterion")
+        for claim in [*evidence.cases, *evidence.rules]:
+            if not claim.source_ids or not set(claim.source_ids) <= sources.keys():
+                raise ValueError("Unknown technical source")
+        for case in evidence.cases:
+            if case.kind == "allure" and not set(case.source_ids) <= set(criteria[case.criterion_index].source_ids):
+                raise ValueError("Unrelated historical result")
+        return self

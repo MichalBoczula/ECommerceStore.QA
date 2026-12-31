@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from ecommerce_store_qa.application.authoring_context import AuthoringContext
 from ecommerce_store_qa.application.e2e_models import E2EModel
-from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanRequest
+from ecommerce_store_qa.application.planning_models import FunctionalPlan, PlanRequest, PlanRequestV2
 from ecommerce_store_qa.application.planning_service import (
     PlanMismatchError,
     PlanningService,
@@ -58,8 +58,11 @@ class GenerationService:
             raise ExchangeConflictError
         return result
 
-    async def generate(self, session_id: UUID, plan_id: UUID, body: PlanRequest) -> GeneratedPlan:
+    async def generate(self, session_id: UUID, plan_id: UUID, body: PlanRequestV2 | PlanRequest) -> GeneratedPlan:
         prepared = await self.planning.prepare(session_id, plan_id, body)
+        # Keep replay and pin conflicts consistent across both PUTs. Never send v2 to a v1 planner.
+        if isinstance(body, PlanRequestV2):
+            raise AgentUnavailableError
         try:
             return await self.read(session_id, plan_id)
         except ExchangeNotFoundError:

@@ -9,11 +9,27 @@ from ecommerce_store_qa.application.browse_contract import browse_contract
 from ecommerce_store_qa.application.e2e_models import BaHandoffError
 from ecommerce_store_qa.application.evidence_models import EvidenceExchange, Rule, TechnicalEvidence
 from ecommerce_store_qa.application.planning_models import Evidence, PlanRequest, PublishedProcess
-from ecommerce_store_qa.application.planning_service import PlanningReader, read_published
 from ecommerce_store_qa.application.session_service import ExchangeTooLargeError, canonical_json
 from ecommerce_store_qa.domain.session import Operation, Session
 
 MAX_PROJECTION_BYTES = 64 * 1024
+
+
+class PlanningReader(Protocol):
+    async def read_process(self, session_id: UUID, run_id: UUID) -> PublishedProcess: ...
+
+
+async def read_published(reader: PlanningReader, session: Session, body: PlanRequest) -> PublishedProcess:
+    handoff = await reader.read_process(body.ba_session_id, body.ba_run_id)
+    if (
+        handoff.id != body.ba_run_id
+        or handoff.session_id != body.ba_session_id
+        or handoff.draft_sha256 != body.draft_sha256
+        or session.snapshot_id not in (None, handoff.draft.snapshot_id)
+        or session.jira_issue_key not in (None, handoff.jira_issue.key)
+    ):
+        raise BaHandoffError
+    return handoff
 
 
 class EvidenceReader(PlanningReader, Protocol):
