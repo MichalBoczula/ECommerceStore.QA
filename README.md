@@ -204,3 +204,19 @@ Use the digest in the `image-reference` artifact for deployment.
 
 See [low-level design](docs/lld.md).
 
+
+### Investigating a failed planning PUT
+
+Read Problem Details directly in the HTTP response. The existing 502 and 503 codes remain stable.
+For example, a rejected plan can include
+`stage=agent cause=plan_mismatch foundryHttp=200 status=failed rule=ordered_fixture criterionIndex=0`.
+Use the zero-based index to locate the acceptance criterion. For `model_incomplete`, check
+`reason` for `max_output_tokens` or `content_filter`. A failure at `api_validation` means that
+the independent API validator rejected the returned plan. An absent cause from upstream cannot
+be reconstructed. Check the stage before retrying.
+
+In PowerShell use `$_.ErrorDetails.Message | ConvertFrom-Json | Select-Object traceId, detail, errors`
+inside the catch block. Each diagnostic also appears as a name/message pair under entity
+`qaPlanner`. Match `traceId` to the `qa.plan.failed` console event for this attempt and
+`planId` to the hosted agent logs across attempts. No raw model output, exception messages,
+unknown metadata or prompts are forwarded by this diagnostic path.
