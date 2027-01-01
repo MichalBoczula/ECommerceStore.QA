@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from http import HTTPStatus
+from logging import getLogger
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -16,7 +17,7 @@ from ecommerce_store_qa.application.e2e_models import (
     E2EUnavailableError,
     UnsupportedProposalError,
 )
-from ecommerce_store_qa.application.generation import AgentResponseError, AgentUnavailableError
+from ecommerce_store_qa.application.generation import AgentError, AgentResponseError, AgentUnavailableError
 from ecommerce_store_qa.application.planning_service import PlanMismatchError
 from ecommerce_store_qa.application.session_service import (
     ExchangeConflictError,
@@ -110,6 +111,19 @@ def install_error_handlers(app: FastAPI) -> None:
             code=spec.code,
             traceId=trace_id,
         )
+        if isinstance(error, AgentError):
+            fields = {"stage": error.stage, "cause": error.cause, **error.fields}
+            summary = " ".join(f"{key}={value}" for key, value in fields.items())
+            response.detail = f"{spec.detail} {summary}"
+            response.errors = [ValidationEntry(entity="qaPlanner", name=k, message=v) for k, v in fields.items()]
+            getLogger(__name__).warning(
+                "qa.plan.failed traceId=%s planId=%s http=%d code=%s %s",
+                trace_id,
+                request.path_params.get("plan_id"),
+                spec.status,
+                spec.code,
+                summary,
+            )
         headers = dict(error.headers or {}) if isinstance(error, HTTPException) else {}
         headers["X-Trace-Id"] = trace_id
         return JSONResponse(

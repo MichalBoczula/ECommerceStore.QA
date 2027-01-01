@@ -658,3 +658,68 @@ def test_v2_agent_failure_never_persists(pair: Pair, code: str, expected: int) -
         assert result.status_code == expected and "PRIVATE_MODEL_TEXT" not in result.text
         assert client.get(url).status_code == 404
         assert calls == ([] if code == "wrong_pin" else ["agent"])
+
+
+@pytest.mark.parametrize(
+    ("body", "diagnostic"),
+    [
+        (
+            {
+                "status": "failed",
+                "metadata": {"qa_error_code": "plan_mismatch", "qa_rule": "ordered_fixture", "qa_criterion_index": "0"},
+            },
+            "rule=ordered_fixture criterionIndex=0",
+        ),
+        (
+            {"status": "incomplete", "output": [], "incomplete_details": {"reason": "max_output_tokens"}},
+            "reason=max_output_tokens",
+        ),
+        (
+            {
+                "status": "failed",
+                "metadata": {"qa_error_code": "invalid_schema", "qa_validation_kind": "extra_forbidden"},
+            },
+            "validationKind=extra_forbidden",
+        ),
+        (
+            {"status": "failed", "metadata": {"qa_error_code": "model_http_error", "qa_provider_status": "429"}},
+            "providerHttp=429",
+        ),
+        ({"status": "completed", "output": []}, "cause=invalid_assistant_message"),
+        (
+            {
+                "status": "failed",
+                "metadata": {
+                    "qa_error_code": "plan_mismatch",
+                    "qa_rule": "PRIVATE_KEY",
+                    "qa_criterion_index": "0\\nPRIVATE_VALUE",
+                },
+            },
+            "cause=plan_mismatch",
+        ),
+        ({"status": "failed", "metadata": {"qa_error_code": ["PRIVATE_CODE"]}}, "cause=unexpected_status"),
+        ({"status": "incomplete", "incomplete_details": {"reason": "PRIVATE_REASON"}}, "cause=model_incomplete"),
+        ({"status": "PRIVATE_STATUS"}, "cause=invalid_envelope"),
+    ],
+)
+def test_agent_diagnostics(
+    pair: Pair, caplog: pytest.LogCaptureFixture, body: dict[str, object], diagnostic: str
+) -> None:
+    plan_id = uuid4()
+
+    def agent(request: Request) -> Response:
+        assert request.headers["x-client-run-id"] == str(plan_id)
+        return Response(200, json={**body, "error": {"message": "PRIVATE_MODEL_TEXT"}})
+
+    with TestClient(_app(pair, MemoryRepository(), [], agent, "1"), headers=HEADERS) as client:
+        url = f"{ROOT}/{_author(client)}/test-plans/{plan_id}"
+        result = client.put(url, json={**_pins(pair), "planningVersion": 2})
+        assert result.status_code == 502
+        data = result.json()
+        assert data["code"] == "agent_invalid_response"
+        assert diagnostic in data["detail"] and diagnostic in caplog.text
+        assert data["errors"][0]["entity"] == "qaPlanner"
+        assert data["traceId"] == result.headers["X-Trace-Id"]
+        assert f"traceId={data['traceId']} planId={plan_id}" in caplog.text
+        assert "PRIVATE_" not in result.text + caplog.text
+        assert client.get(url).status_code == 404

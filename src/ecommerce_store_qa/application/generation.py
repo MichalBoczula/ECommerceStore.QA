@@ -20,11 +20,19 @@ from ecommerce_store_qa.application.session_service import (
 from ecommerce_store_qa.domain.session import ExchangeSource
 
 
-class AgentUnavailableError(Exception):
+class AgentError(Exception):
+    def __init__(self, stage: str, cause: str, **fields: str):
+        self.stage = stage
+        self.cause = cause
+        self.fields = fields
+        super().__init__(cause)
+
+
+class AgentUnavailableError(AgentError):
     pass
 
 
-class AgentResponseError(Exception):
+class AgentResponseError(AgentError):
     pass
 
 
@@ -68,13 +76,16 @@ class GenerationService:
         except ExchangeNotFoundError:
             pass
         if self.agent is None or (isinstance(body, PlanRequestV2) and self.v2_version != self.agent.version):
-            raise AgentUnavailableError
+            raise AgentUnavailableError("configuration", "agent_disabled" if self.agent is None else "version_mismatch")
         context = await self.planning.contexts.pin(session_id)
         plan = await self.agent.generate(plan_id, prepared, context)
         try:
             receipt = await self.planning.validate(session_id, plan_id, plan)
-        except PlanMismatchError:
-            raise AgentResponseError from None
+        except PlanMismatchError as exc:
+            fields: dict[str, str] = {}
+            if exc.mismatch:
+                fields.update(rule=exc.mismatch.rule, criterionIndex=str(exc.mismatch.index))
+            raise AgentResponseError("api_validation", "plan_mismatch", **fields) from None
         result = GeneratedPlan(plan=plan, receipt=receipt, agent_version=self.agent.version)
         capture = CaptureExchange(
             ExchangeSource.GENERATED_PLAN,
