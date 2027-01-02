@@ -152,6 +152,9 @@ reuses it. Concurrent first attempts may both invoke the model and share the fir
 saved result. Changed BA pins conflict (409). Invalid model responses (502)
 and unavailable generation (503) can be retried with the same pins.
 
+See the proposed [functional plan review and deterministic BDD design](docs/functional-plan-review-bdd.md)
+for QA-01 through QA-03. These review and preview routes are planned.
+
 ## Author a storefront BDD test
 
 The first journey opens a phone from the catalog and verifies its details.
