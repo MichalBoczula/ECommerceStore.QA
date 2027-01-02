@@ -10,6 +10,7 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from ecommerce_store_qa.application.authoring_context import AuthoringContext
+from ecommerce_store_qa.application.binding_diagnostics import binding_message
 from ecommerce_store_qa.application.contracts_v2 import FunctionalPlanV2, parse_unique_json
 from ecommerce_store_qa.application.evidence_models import PlanningInputV2
 from ecommerce_store_qa.application.generation import AgentResponseError, AgentUnavailableError
@@ -97,6 +98,9 @@ def _diagnose(content: bytes, status: int) -> tuple[str, dict[str, str]]:
                 fields["rule"] = rule
                 if isinstance(index, str) and fullmatch(r"[0-9]{1,5}", index):
                     fields["criterionIndex"] = index
+                reason = metadata.get("qa_binding_reason")
+                if isinstance(reason, str) and binding_message(rule, reason):
+                    fields["bindingReason"] = reason
             kind = metadata.get("qa_validation_kind")
             if code == "invalid_schema" and isinstance(kind, str) and kind in _KINDS:
                 fields["validationKind"] = kind
