@@ -723,3 +723,86 @@ def test_agent_diagnostics(
         assert f"traceId={data['traceId']} planId={plan_id}" in caplog.text
         assert "PRIVATE_" not in result.text + caplog.text
         assert client.get(url).status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("rule", "reason", "explanation"),
+    [
+        ("case_variant", "no_match", "No BDD example"),
+        ("case_variant", "ambiguous_match", "Several BDD examples"),
+        ("blocked_required", "no_match", "No BDD case"),
+        ("blocked_required", "ambiguous_match", "The evidence does not identify"),
+        ("historical_variant", "missing_history", "No passing Allure"),
+        ("historical_variant", "ambiguous_match", "Several historical"),
+        ("historical_variant", "duplicate_source", "The scenario cites"),
+        ("historical_variant", "wrong_history", "The citations do not match"),
+        ("technical_variant", "wrong_technical_sources", "Technical citations"),
+    ],
+)
+@pytest.mark.parametrize("http", [200, 500])
+def test_binding_reason_reaches_client_and_log(
+    pair: Pair, caplog: pytest.LogCaptureFixture, rule: str, reason: str, explanation: str, http: int
+) -> None:
+    def agent(_: Request) -> Response:
+        return Response(
+            http,
+            json={
+                "status": "failed",
+                "metadata": {
+                    "qa_error_code": "plan_mismatch",
+                    "qa_rule": rule,
+                    "qa_criterion_index": "0",
+                    "qa_binding_reason": reason,
+                    "message": "PRIVATE_VALUE",
+                },
+            },
+        )
+
+    with TestClient(_app(pair, MemoryRepository(), [], agent, "1"), headers=HEADERS) as client:
+        url = f"{ROOT}/{_author(client)}/test-plans/{uuid4()}"
+        result = client.put(url, json={**_pins(pair), "planningVersion": 2})
+        data = result.json()
+        assert result.status_code == 502 and data["code"] == "agent_invalid_response"
+        assert data["detail"].startswith(f"Criterion 0. {explanation}")
+        assert {"entity": "qaPlanner", "name": "bindingReason", "message": reason} in data["errors"]
+        assert f"bindingReason={reason}" in data["detail"] and f"bindingReason={reason}" in caplog.text
+        assert data["traceId"] == result.headers["X-Trace-Id"] and data["traceId"] in caplog.text
+        assert "PRIVATE_" not in result.text + caplog.text
+        assert client.get(url).status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("code", "rule", "reason"),
+    [
+        ("plan_mismatch", "historical_variant", None),
+        ("plan_mismatch", "historical_variant", "wrong_history\nPRIVATE_DATA"),
+        ("plan_mismatch", "historical_variant", ["wrong_history"]),
+        ("plan_mismatch", "historical_variant", "wrong_technical_sources"),
+        ("plan_mismatch", "PRIVATE_RULE", "wrong_history"),
+        ("invalid_schema", "historical_variant", "wrong_history"),
+    ],
+)
+def test_ignore_untrusted_binding_reason(
+    pair: Pair, caplog: pytest.LogCaptureFixture, code: str, rule: str, reason: object
+) -> None:
+    def agent(_: Request) -> Response:
+        return Response(
+            200,
+            json={
+                "status": "failed",
+                "metadata": {
+                    "qa_error_code": code,
+                    "qa_rule": rule,
+                    "qa_criterion_index": "0",
+                    "qa_binding_reason": reason,
+                },
+            },
+        )
+
+    with TestClient(_app(pair, MemoryRepository(), [], agent, "1"), headers=HEADERS) as client:
+        url = f"{ROOT}/{_author(client)}/test-plans/{uuid4()}"
+        result = client.put(url, json={**_pins(pair), "planningVersion": 2})
+        assert result.status_code == 502
+        assert result.json()["detail"].startswith("Foundry returned an invalid functional plan.")
+        for forbidden in ("bindingReason", "PRIVATE_", "wrong_history", "wrong_technical_sources"):
+            assert forbidden not in result.text + caplog.text

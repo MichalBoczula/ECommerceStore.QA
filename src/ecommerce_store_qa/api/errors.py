@@ -11,6 +11,7 @@ from pymongo.errors import ConnectionFailure
 from starlette.exceptions import HTTPException
 
 from ecommerce_store_qa.application.authoring_context import AuthorSessionRequiredError
+from ecommerce_store_qa.application.binding_diagnostics import binding_message
 from ecommerce_store_qa.application.e2e_models import (
     BaHandoffError,
     E2EPublicationConflictError,
@@ -114,7 +115,10 @@ def install_error_handlers(app: FastAPI) -> None:
         if isinstance(error, AgentError):
             fields = {"stage": error.stage, "cause": error.cause, **error.fields}
             summary = " ".join(f"{key}={value}" for key, value in fields.items())
-            response.detail = f"{spec.detail} {summary}"
+            explanation = binding_message(fields.get("rule", ""), fields.get("bindingReason", ""))
+            if explanation and "criterionIndex" in fields:
+                explanation = f"Criterion {fields['criterionIndex']}. {explanation}"
+            response.detail = f"{explanation or spec.detail} {summary}"
             response.errors = [ValidationEntry(entity="qaPlanner", name=k, message=v) for k, v in fields.items()]
             getLogger(__name__).warning(
                 "qa.plan.failed traceId=%s planId=%s http=%d code=%s %s",

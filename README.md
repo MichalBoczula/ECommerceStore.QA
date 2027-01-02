@@ -220,3 +220,10 @@ inside the catch block. Each diagnostic also appears as a name/message pair unde
 `qaPlanner`. Match `traceId` to the `qa.plan.failed` console event for this attempt and
 `planId` to the hosted agent logs across attempts. No raw model output, exception messages,
 unknown metadata or prompts are forwarded by this diagnostic path.
+
+### Evidence binding failures
+
+For a known agent `plan_mismatch` rule and `qa_binding_reason` combination the API starts
+`detail` with a safe explanation and a check to perform. The diagnostic suffix, console
+event and `errors` entries include `bindingReason`. An absent or unrecognized reason
+keeps the previous generic response. See the [planning error audit](docs/planning-errors.md).
